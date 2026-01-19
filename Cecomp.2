@@ -1,0 +1,244 @@
+import streamlit as st
+import pandas as pd
+from sqlalchemy import Column, Integer, String, ForeignKey, Text, Float, DateTime
+from sqlalchemy.orm import declarative_base, relationship, Session
+from datetime import datetime
+
+# --- 1. CONFIGURAÇÃO E CONEXÃO (Modernizado) ---
+st.set_page_config(page_title="CECOMP - SESAU/RO", layout="wide")
+
+# Utilizando st.connection para gerenciamento automático de conexões e cache [3]
+# O Streamlit gerencia a Engine e a Session do SQLAlchemy automaticamente aqui.
+conn = st.connection("central_compras", type="sql", url="sqlite:///central_compras.db")
+
+# Acesso à sessão subjacente para operações de ORM (Insert/Update/Delete)
+session = conn.session
+
+# --- 2. MODELAGEM DO BANCO DE DADOS ---
+Base = declarative_base()
+
+class Usuario(Base):
+    __tablename__ = 'usuarios'
+    id = Column(Integer, primary_key=True)
+    nome = Column(String(100), nullable=False)
+    login = Column(String(50), unique=True, nullable=False)
+    senha = Column(String(50), nullable=False)
+
+class Setor(Base):
+    __tablename__ = 'setores'
+    id = Column(Integer, primary_key=True)
+    nome = Column(String(100), nullable=False)
+
+class Modalidade(Base):
+    __tablename__ = 'modalidades'
+    id = Column(Integer, primary_key=True)
+    nome = Column(String(100), nullable=False)
+    fases = relationship("FaseTemplate", back_populates="modalidade", cascade="all, delete-orphan")
+
+class FaseTemplate(Base):
+    __tablename__ = 'fases_template'
+    id = Column(Integer, primary_key=True)
+    nome = Column(String(100))
+    ordem = Column(Integer)
+    modalidade_id = Column(Integer, ForeignKey('modalidades.id'))
+    modalidade = relationship("Modalidade", back_populates="fases")
+
+class Processo(Base):
+    __tablename__ = 'processos'
+    id = Column(Integer, primary_key=True)
+    numero_sei = Column(String(50), unique=True)
+    objeto = Column(Text)
+    data_autorizacao = Column(DateTime, default=datetime.now)
+    valor_previsto = Column(Float, default=0.0) # Novo campo validado
+    modalidade_id = Column(Integer, ForeignKey('modalidades.id'))
+    fase_atual = Column(String(100))
+    setor_origem_id = Column(Integer, ForeignKey('setores.id'))
+
+# Criação das tabelas se não existirem (usando a engine atrelada à conexão)
+Base.metadata.create_all(conn.engine)
+
+# --- 3. DADOS INICIAIS (SEED) ---
+# Verifica se já existem dados para evitar duplicidade
+if session.query(Usuario).count() == 0:
+    session.add(Usuario(nome="Administrador", login="admin", senha="123"))
+    session.commit()
+
+if session.query(Setor).count() == 0:
+    setores_nomes = ["NPA", "NAP", "NMP", "NSC", "NSM", "NDJPL", "NOSE", "NMCHE", "NMSG", "NMN", "NLAB"]
+    for s in setores_nomes:
+        session.add(Setor(nome=s))
+    session.commit()
+
+# --- 4. CONTROLE DE SESSÃO E LOGIN ---
+if "autenticado" not in st.session_state:
+    st.session_state.autenticado = False
+
+if not st.session_state.autenticado:
+    st.title("🏛️ CECOMP - SESAU/RO")
+    
+    with st.form("login_seguro"):
+        u = st.text_input("Usuário")
+        p = st.text_input("Senha", type="password")
+        
+        # Obrigatório terminar com form_submit_button [1]
+        if st.form_submit_button("Entrar"):
+            user = session.query(Usuario).filter_by(login=u, senha=p).first()
+            if user:
+                st.session_state.autenticado = True
+                st.session_state.usuario_nome = user.nome
+                st.rerun() # [4]
+            else:
+                st.error("Credenciais inválidas.")
+    st.stop()
+
+# --- 5. SISTEMA PRINCIPAL ---
+st.sidebar.title(f"👤 {st.session_state.usuario_nome}")
+if st.sidebar.button("Sair"):
+    st.session_state.autenticado = False
+    st.rerun()
+
+menu = st.sidebar.selectbox(
+    "Menu", 
+    ["Dashboard", "Configurador de Modalidades", "Novo Processo", "Gestão de Tabelas (Novo)"]
+)
+
+# --- MÓDULO: DASHBOARD ---
+if menu == "Dashboard":
+    st.title("📋 Visão Geral")
+    
+    # Uso de pandas para ler via conexão [5]
+    df_proc = pd.read_sql(session.query(Processo).statement, session.bind)
+    
+    if not df_proc.empty:
+        col1, col2 = st.columns(2)
+        
+        # Métricas simples [6]
+        col1.metric("Total de Processos", len(df_proc))
+        col1.metric("Valor Total Previsto", f"R$ {df_proc['valor_previsto'].sum():,.2f}")
+        
+        # Gráfico de barras simples [7]
+        st.subheader("Processos por Fase")
+        st.bar_chart(df_proc["fase_atual"].value_counts())
+        
+        st.dataframe(df_proc, use_container_width=True)
+    else:
+        st.info("Nenhum processo cadastrado no sistema.")
+
+# --- MÓDULO: CONFIGURADOR DE MODALIDADES ---
+elif menu == "Configurador de Modalidades":
+    st.title("⚙️ Configurar Modalidades")
+    
+    with st.form("form_modalidade_correto"):
+        nome_m = st.text_input("Nome da Modalidade")
+        fases_padrao = ["Recepção", "Análise", "Precificação", "TR", "Jurídico", "Publicação", "Finalizado"]
+        escolhidas = st.multiselect("Definir Fases:", fases_padrao)
+        
+        submitted = st.form_submit_button("Salvar Estrutura")
+        
+        if submitted:
+            if not nome_m or not escolhidas:
+                st.warning("Preencha o nome e selecione pelo menos uma fase.")
+            else:
+                # Criação no banco
+                nova_mod = Modalidade(nome=nome_m)
+                session.add(nova_mod)
+                session.flush() # Garante o ID antes do commit
+                
+                for i, f in enumerate(escolhidas):
+                    session.add(FaseTemplate(nome=f, ordem=i, modalidade_id=nova_mod.id))
+                
+                session.commit()
+                st.success(f"Modalidade '{nome_m}' criada com {len(escolhidas)} fases!")
+
+# --- MÓDULO: NOVO PROCESSO (COM VALIDAÇÕES) ---
+elif menu == "Novo Processo":
+    st.title("📝 Cadastro de Processo Validado")
+    
+    mods = session.query(Modalidade).all()
+    
+    if not mods:
+        st.error("Configure as modalidades antes de cadastrar processos.")
+    else:
+        with st.form("novo_p_validado"):
+            col_a, col_b = st.columns(2)
+            
+            with col_a:
+                sei = st.text_input("Número SEI (Único)")
+                # Adicionado: Input numérico com validação visual [8]
+                valor = st.number_input("Valor Previsto (R$)", min_value=0.0, step=100.0, format="%.2f")
+            
+            with col_b:
+                m_id = st.selectbox(
+                    "Modalidade", 
+                    [m.id for m in mods], 
+                    format_func=lambda x: session.get(Modalidade, x).nome
+                )
+                objeto = st.text_area("Objeto da Compra")
+
+            # Botão de submissão do formulário [1]
+            if st.form_submit_button("Cadastrar Processo"):
+                # 1. Validação de Campos Vazios
+                if not sei or not objeto:
+                    st.error("Os campos 'Número SEI' e 'Objeto' são obrigatórios.")
+                
+                # 2. Validação de Regra de Negócio (Valor)
+                elif valor <= 0:
+                    st.error("O valor previsto deve ser maior que zero.")
+                    
+                # 3. Validação de Duplicidade (Integridade)
+                elif session.query(Processo).filter_by(numero_sei=sei).first():
+                    st.error(f"Erro: O SEI {sei} já existe no banco de dados.")
+                
+                else:
+                    # Se passou em tudo, salva
+                    fase_1 = session.query(FaseTemplate).filter_by(modalidade_id=m_id).order_by(FaseTemplate.ordem).first()
+                    
+                    novo_processo = Processo(
+                        numero_sei=sei,
+                        objeto=objeto,
+                        valor_previsto=valor,
+                        modalidade_id=m_id,
+                        fase_atual=fase_1.nome if fase_1 else "Início"
+                    )
+                    session.add(novo_processo)
+                    session.commit()
+                    st.success("Processo cadastrado com sucesso!")
+
+# --- MÓDULO NOVO: GESTÃO DE TABELAS (DATA EDITOR) ---
+elif menu == "Gestão de Tabelas (Novo)":
+    st.title("🗂️ Gestão Rápida de Setores")
+    st.info("Adicione ou edite setores diretamente na tabela abaixo.")
+
+    # Convertendo dados do ORM para DataFrame para usar no data_editor [5], [9]
+    setores_db = session.query(Setor).all()
+    df_setores = pd.DataFrame([{"id": s.id, "nome": s.nome} for s in setores_db])
+
+    with st.form("editor_setores_form"):
+        # Data Editor permite edição tipo planilha
+        df_editado = st.data_editor(
+            df_setores, 
+            num_rows="dynamic", # Permite adicionar linhas
+            disabled=["id"],    # Bloqueia edição de ID
+            key="editor_setores"
+        )
+        
+        salvar = st.form_submit_button("Salvar Alterações em Lote")
+        
+        if salvar:
+            # Lógica simples de sincronização (focada em inserção para o exemplo)
+            # Detecta novos itens (que não têm ID na lista original ou são novos inputs)
+            nomes_originais = [s.nome for s in setores_db]
+            nomes_editados = df_editado["nome"].tolist()
+            
+            novos = 0
+            for nome in nomes_editados:
+                if nome and nome not in nomes_originais:
+                    session.add(Setor(nome=nome))
+                    novos += 1
+            
+            if novos > 0:
+                session.commit()
+                st.success(f"{novos} novos setores adicionados!")
+                st.rerun()
+            else:
+                st.info("Nenhuma inserção detectada.")
